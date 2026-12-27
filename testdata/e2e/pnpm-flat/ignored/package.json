@@ -1,0 +1,6 @@
+{
+  "name": "ignored",
+  "dependencies": {
+    "react": "*"
+  }
+}

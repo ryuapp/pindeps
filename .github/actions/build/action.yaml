@@ -1,0 +1,12 @@
+name: Build pindeps CLI
+description: Install Bun and Blood with mise and bundle the Node CLI
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+    - name: Install dependencies
+      shell: bash
+      run: bun install --frozen-lockfile
+    - name: Build
+      shell: bash
+      run: bun run build

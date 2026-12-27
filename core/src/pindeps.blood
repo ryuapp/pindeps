@@ -1,0 +1,152 @@
+namespace pindeps
+
+priv struct Target {
+    name: str
+    prefix: str
+    suffix: str
+}
+
+priv fn target(name: str, spec: str) -> Option<Target> {
+    if spec.starts_with("workspace:") || spec.starts_with("catalog:") ||
+       spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") ||
+       spec.starts_with("file:") || spec.starts_with("https://") || spec.starts_with("http://") {
+        return .None
+    }
+
+    let package = name.clone()
+    let version = spec.clone()
+    let prefix = ""
+    let suffix = ""
+    if spec.starts_with("npm:") || spec.starts_with("jsr:") {
+        // Skip the leading @ of a scoped package when finding its version.
+        let body = spec[4..]
+        let start: u64 = if body.starts_with("@") { 1 } else { 0 }
+        let at = body.find_from("@", start) ?? body.len()
+        if at > 0 && at < body.len() {
+            package = body[..at].clone()
+            // A Deno import may name a subpath after the version.
+            let end = body.find_from("/", at + 1) ?? body.len()
+            version = body[at + 1..end].clone()
+            suffix = body[end..].clone()
+        } else {
+            version = body.clone()
+        }
+        prefix = "${spec[..4]}$package@"
+    }
+    let exact = try semver.Version.parse(version)
+    if exact.is_ok() { return .None }
+    .Some(Target { name: package, prefix, suffix })
+}
+
+priv fn locked(lock: Lock, importer: str, name: str) -> Option<str> {
+    if lock.importers.get_view(importer) is .Some(local) {
+        if local.lookup(name) is .Some(version) { return .Some(version) }
+    }
+    lock.versions.lookup(name)
+}
+
+priv fn catalog_key(catalog: str, name: str) -> str {
+    if catalog.is_empty() || catalog == "default" {
+        "catalog:$name"
+    } else {
+        "catalog:$catalog:$name"
+    }
+}
+
+// Deno records versions on the consuming workspace. pnpm has a catalog
+// index, but --dev should only edit entries referenced by devDependencies.
+priv fn select_catalogs(mut lock: Lock, manifests: Vec<Manifest>) {
+    let selected = Map.new<str, str>()
+    for manifest in manifests {
+        for section in manifest.sections {
+            if section.catalog.is_some() { continue }
+            for i in section.start..section.end {
+                let node = manifest.nodes[i]
+                if !node.spec.starts_with("catalog:") { continue }
+                let key = catalog_key(node.spec[8..], node.name)
+                if lock.catalogs.lookup(key) is .Some(version) {
+                    selected.insert(move key, move version)
+                } else if locked(lock, manifest.importer, node.name) is .Some(version) {
+                    selected.insert(move key, move version)
+                }
+            }
+        }
+    }
+    lock.catalogs = move selected
+}
+
+priv fn resolve(lock: Lock, importer: str, section: Section, name: str, dep: Target, only_referenced: bool) -> Option<str> {
+    if section.catalog is .Some(catalog) {
+        let key = catalog_key(catalog, name)
+        if only_referenced || lock.catalogs.contains(key) { return lock.catalogs.lookup(key) }
+        return lock.versions.lookup(name)
+    }
+    locked(lock, importer, dep.name)
+}
+
+@derive(std.Json)
+priv struct Change { name: str, previous: str, version: str }
+
+@derive(std.Json)
+priv struct Report {
+    content: Option<str>
+    changes: Vec<Change>
+    missing: Vec<str>
+    total: u64
+}
+
+priv struct Edit { start: u64, end: u64, value: str }
+
+priv fn replacement(version: str, quote: Quote) -> str {
+    if quote == .Single {
+        let escaped = version.replace("'", "''")
+        return "'$escaped'"
+    }
+    if quote == .Plain && (try semver.Version.parse(version)).is_ok() {
+        return version.clone()
+    }
+    std.json.encode(version)
+}
+
+// Sort the original byte ranges once, then copy untouched text verbatim.
+priv fn render(source: str, mut edits: Vec<Edit>) -> str fails { Invalid } {
+    edits.sort_by { a, b => a.start.cmp(b.start) }
+    let output = ""
+    let cursor: u64 = 0
+    for edit in edits {
+        if edit.start < cursor || edit.end > source.len() || edit.end < edit.start {
+            fail Invalid { message: "Invalid manifest edit range" }
+        }
+        output.push(source[cursor..edit.start])
+        output.push(edit.value)
+        cursor = edit.end
+    }
+    output.push(source[cursor..])
+    output
+}
+
+priv fn pin_manifest(lock: Lock, manifest: Manifest, source: str, only_referenced: bool, check: bool) -> Report fails { Invalid } {
+    let report = Report { content: .None, changes: [], missing: [], total: manifest.nodes.len() }
+    let edits = Vec.new<Edit>()
+    for section in manifest.sections {
+        for i in section.start..section.end {
+            let node = manifest.nodes[i]
+            let .Some(dep) = target(node.name, node.spec) else { continue }
+            let .Some(value) = resolve(lock, manifest.importer, section, node.name, dep, only_referenced) else {
+                if section.catalog.is_none() { report.missing.push(node.name.clone()) }
+                continue
+            }
+            let pinned = "${dep.prefix}$value${dep.suffix}"
+            if value.is_empty() || pinned == node.spec { continue }
+            if !check {
+                let .Some(span) = node.span else {
+                    fail Invalid { message: "Cannot locate the version of ${node.name} in the manifest" }
+                }
+                edits.push(Edit { start: span.start, end: span.end, value: replacement(pinned, span.quote) })
+            }
+            report.changes.push(Change { name: node.name.clone(), previous: node.spec.clone(), version: pinned })
+        }
+    }
+    if !edits.is_empty() { report.content = .Some(render(source, mut edits)?) }
+    report
+}

@@ -1,4 +1,4 @@
-import { gray, green, yellow } from "@ryu/enogu";
+import { gray, green, yellow } from "enogu";
 
 export function showHelp(): void {
   console.log(

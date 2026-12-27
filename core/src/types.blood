@@ -1,0 +1,50 @@
+namespace pindeps
+
+priv struct Invalid { message: str }
+
+priv struct Lock {
+    versions: Map<str, str>
+    importers: Map<str, Map<str, str>>
+    catalogs: Map<str, str>
+}
+
+priv fn empty_lock() -> Lock {
+    Lock {
+        versions: Map.new<str, str>()
+        importers: Map.new<str, Map<str, str>>()
+        catalogs: Map.new<str, str>()
+    }
+}
+
+priv fn add_import(mut lock: Lock, importer: str, move name: str, move version: str) {
+    let local = lock.importers.remove(importer) ?? Map.new<str, str>()
+    local.insert(move name, move version)
+    lock.importers.insert(importer.clone(), move local)
+}
+
+@derive(Copy, Eq)
+priv enum Quote { Plain, Single, Double }
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64, quote: Quote }
+
+// Flat manifest AST. Each section owns the half-open range [start, end)
+// in nodes. Spans address the original UTF-8 bytes, including any quotes.
+priv struct Dependency { name: str, spec: str, span: Option<Span> }
+priv struct Section { start: u64, end: u64, catalog: Option<str> }
+
+priv struct Manifest {
+    importer: str
+    sections: Vec<Section>
+    nodes: Vec<Dependency>
+    workspaces: Vec<str>
+}
+
+priv fn empty_manifest(importer: str) -> Manifest {
+    Manifest { importer: importer.clone(), sections: [], nodes: [], workspaces: [] }
+}
+
+priv fn finish_section(mut ast: Manifest, start: u64, move catalog: Option<str>) {
+    let end = ast.nodes.len()
+    if start < end { ast.sections.push(Section { start, end, catalog }) }
+}

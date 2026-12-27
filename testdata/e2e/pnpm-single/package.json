@@ -1,0 +1,11 @@
+{
+  "name": "pnpm-single",
+  "private": true,
+  "dependencies": {
+    "clsx": "^1.2.0",
+    "enogu": "catalog:"
+  },
+  "devDependencies": {
+    "jsonc-parser": "~3.3.0"
+  }
+}

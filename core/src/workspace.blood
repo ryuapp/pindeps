@@ -1,0 +1,107 @@
+namespace pindeps
+
+// yaml.Doc exposes the decoded value but no public source offsets. For a
+// source-backed scalar, as_bytes_with returns an empty slice until the
+// supplied prefix contains the entire scalar. Locate that end in O(log n).
+priv fn yaml_span(source: [u8], doc: yaml.Doc, id: yaml.NodeId) -> Option<Span> {
+    let length = doc.as_bytes(id).len()
+    if length == 0 || !doc.as_bytes_with(source[..0], id).is_empty() { return .None }
+    let low = length
+    let high = source.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if doc.as_bytes_with(source[..mid], id).is_empty() {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    let start = high - length
+    if !std.slice.eq(source[start..high], doc.as_bytes(id)) { return .None }
+    if doc.kind(id) == .Alias {
+        if start == 0 || source[start - 1] != '*' { return .None }
+        return .Some(Span { start: start - 1, end: high, quote: .Plain })
+    }
+    let style = doc.scalar_style(id)
+    if style == .Plain { return .Some(Span { start, end: high, quote: .Plain }) }
+    if style != .Single && style != .Double { return .None }
+    if start == 0 || high >= source.len() { return .None }
+    let quote: Quote = if style == .Single { .Single } else { .Double }
+    .Some(Span { start: start - 1, end: high + 1, quote })
+}
+
+// Escaped quoted scalars are decoded into a separate buffer. In that case,
+// start at the key and walk just its quoted value in the original document.
+priv fn yaml_value_span(source: [u8], doc: yaml.Doc, entry: YamlPair) -> Option<Span> {
+    if yaml_span(source, doc, entry.raw) is .Some(span) { return .Some(span) }
+    let style = doc.scalar_style(entry.raw)
+    if style != .Single && style != .Double { return .None }
+    let .Some(key) = yaml_span(source, doc, entry.key) else { return .None }
+    let i = key.end
+    while i < source.len() && (source[i] == ' ' || source[i] == '\t') { i += 1 }
+    if i >= source.len() || source[i] != ':' { return .None }
+    i += 1
+    while i < source.len() && (source[i] == ' ' || source[i] == '\t' || source[i] == '\n' || source[i] == '\r') { i += 1 }
+    let marker: u8 = if style == .Double { '"' } else { '\'' }
+    if i >= source.len() || source[i] != marker { return .None }
+    let start = i
+    i += 1
+    while i < source.len() {
+        if style == .Double && source[i] == '\\' {
+            i += 2
+        } else if source[i] == marker {
+            if style == .Single && i + 1 < source.len() && source[i + 1] == marker {
+                i += 2
+                continue
+            }
+            let quote: Quote = if style == .Double { .Double } else { .Single }
+            return .Some(Span { start, end: i + 1, quote })
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn yaml_section(mut ast: Manifest, source: str, doc: yaml.Doc, id: yaml.NodeId, catalog: str) fails { Invalid } {
+    let first = ast.nodes.len()
+    for entry in yaml_pairs(doc, id)? {
+        let name = entry.name.clone()
+        let spec = doc.as_str(entry.value) ?? { fail Invalid { message: "Expected a version for $name" } }
+        // Replace an alias at the point of use, never its shared definition.
+        let span = yaml_value_span(source, doc, entry)
+        ast.nodes.push(Dependency { name, spec, span })
+    }
+    finish_section(mut ast, first, .Some(catalog.clone()))
+}
+
+priv fn pnpm_patterns(source: str) -> Option<Vec<str>> fails { Invalid } {
+    let doc = yaml_document(source)?
+    let .Some(root) = doc.root_id() else { return .None }
+    let .Some(packages) = doc.get(root, "packages") else { return .None }
+    if doc.kind(packages) != .Seq { fail Invalid { message: "Expected a list of workspace patterns" } }
+    let workspaces = Vec.new<str>()
+    let next = doc.first_child(packages)
+    loop {
+        let .Some(id) = next else { break }
+        let path = doc.as_str(id) ?? { fail Invalid { message: "Invalid workspace pattern" } }
+        workspaces.push(move path)
+        next = doc.next_child(packages, id)
+    }
+    .Some(workspaces)
+}
+
+priv fn workspace_manifest(source: str) -> Manifest fails { Invalid } {
+    let doc = yaml_document(source)?
+    let ast = empty_manifest(".")
+    let .Some(root) = doc.root_id() else { return ast }
+    if doc.get(root, "catalog") is .Some(catalog) {
+        yaml_section(mut ast, source, doc, catalog, "")?
+    }
+    if doc.get(root, "catalogs") is .Some(catalogs) {
+        for entry in yaml_pairs(doc, catalogs)? {
+            yaml_section(mut ast, source, doc, entry.raw, entry.name)?
+        }
+    }
+    ast
+}

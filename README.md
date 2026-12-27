@@ -32,9 +32,6 @@ npx pindeps@latest
 yarn dlx pindeps
 pnpm dlx pindeps
 bunx pindeps@latest
-
-# Secure usage with Deno (v2.6.0 or higher):
-dx -rWR="." pindeps
 ```
 
 ### `--dev` flag

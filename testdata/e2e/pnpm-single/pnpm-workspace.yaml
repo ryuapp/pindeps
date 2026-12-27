@@ -1,0 +1,5 @@
+autoInstallPeers: true
+minimumReleaseAge: 1440
+
+catalog:
+  enogu: "^0.6.0" # Terminal colors

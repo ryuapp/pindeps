@@ -1,0 +1,46 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+catalogs:
+  default:
+    enogu:
+      specifier: ^0.6.0
+      version: 0.6.2
+
+importers:
+
+  .:
+    dependencies:
+      clsx:
+        specifier: ^1.2.0
+        version: 1.2.1
+      enogu:
+        specifier: 'catalog:'
+        version: 0.6.2
+    devDependencies:
+      jsonc-parser:
+        specifier: ~3.3.0
+        version: 3.3.1
+
+packages:
+
+  clsx@1.2.1:
+    resolution: {integrity: sha512-EcR6r5a8bj6pu3ycsa/E/cKVGuTgZJZdsyUYHOksG/UHIiKfjxzRxYJpyVBwYaQeOvghal9fcc4PidlgzugAQg==}
+    engines: {node: '>=6'}
+
+  enogu@0.6.2:
+    resolution: {integrity: sha512-gPvPpHxTGn0J+izA6AsK+vQ1PSIQWRMoik7MqzDwfGt9LUcRoielQ2KHoDNYilpkmTjAYLU5d2TkhXNxHDsjHA==}
+
+  jsonc-parser@3.3.1:
+    resolution: {integrity: sha512-HUgH65KyejrUFPvHFPbqOY0rsFip3Bo5wb4ngvdi1EpCYWUQDC5V+Y7mZws+DLkr4M//zQJoanu1SP+87Dv1oQ==}
+
+snapshots:
+
+  clsx@1.2.1: {}
+
+  enogu@0.6.2: {}
+
+  jsonc-parser@3.3.1: {}
