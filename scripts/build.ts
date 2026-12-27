@@ -1,20 +1,10 @@
-#!/usr/bin/env -S deno run -WRES --allow-ffi scripts/build.ts
-import denoPlugin from "@deno/rolldown-plugin";
-import { build } from "tsdown";
+import { build, write } from "bun";
 
-await Deno.remove("./bin").catch(() => {});
-
-await build({
-  config: false,
-  entry: {
-    bin: "./src/main.ts",
-  },
+// Bundle the Wasm bytes so the published CLI remains a single Node executable.
+const { outputs } = await build({
+  entrypoints: ["./src/main.ts"],
+  target: "node",
   format: "esm",
-  target: false,
-  clean: false,
-  outDir: ".",
-  plugins: [denoPlugin()],
-  outputOptions: {
-    entryFileNames: "bin",
-  },
 });
+
+await write("bin", outputs[0], { mode: 0o755 });

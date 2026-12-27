@@ -1,0 +1,123 @@
+namespace pindeps
+
+// Mask JSONC syntax with spaces so every JSON token keeps its original UTF-8
+// offset. The JSON parser still validates the values, escapes and delimiters.
+priv fn clean_jsonc(source: str) -> str fails { Invalid } {
+    let n = source.len()
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    bytes.push_str(source)
+    let i: u64 = 0
+    if n >= 3 && source.byte(0) == 239 && source.byte(1) == 187 && source.byte(2) == 191 {
+        for j in 0..3 { bytes.set(j, ' ') }
+        i = 3
+    }
+    let previous: u8 = 0
+    let comma = n
+    while i < n {
+        let c = source.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n {
+            let next = source.byte(i + 1)
+            if next == '/' || next == '*' {
+                let start = i
+                i += 2
+                if next == '/' {
+                    while i < n && source.byte(i) != '\n' && source.byte(i) != '\r' { i += 1 }
+                } else {
+                    while i + 1 < n && !(source.byte(i) == '*' && source.byte(i + 1) == '/') { i += 1 }
+                    if i + 1 >= n { fail Invalid { message: "Unterminated JSONC comment" } }
+                    i += 2
+                }
+                for j in start..i { bytes.set(j, ' ') }
+                continue
+            }
+        }
+        if (c == '}' || c == ']') && comma < n { bytes.set(comma, ' ') }
+        comma = if c == ',' && previous != ',' && previous != '[' && previous != '{' { i } else { n }
+        previous = c
+        i += 1
+        if c == '"' {
+            while i < n {
+                let ch = source.byte(i)
+                i += 1
+                if ch == '"' { break }
+                if ch == '\\' { i += 1 }
+            }
+        }
+    }
+    bytes.into_str() ?? { fail Invalid { message: "Invalid JSONC encoding" } }
+}
+
+priv fn json_section(mut parser: std.json.Pull, mut ast: Manifest, move catalog: Option<str>, include: bool) fails { std.json.Bad } {
+    let first = ast.nodes.len()
+    parser.enter_object()?
+    loop {
+        let .Some(raw) = parser.next_field_key()? else { break }
+        let name = std.json.key_str(raw)?
+        let start = parser.offset()
+        let spec = parser.read_str()?
+        if include {
+            let span = Span { start, end: parser.offset(), quote: .Double }
+            ast.nodes.push(Dependency { name, spec, span: .Some(span) })
+        }
+    }
+    finish_section(mut ast, first, move catalog)
+}
+
+priv fn json_workspaces(mut parser: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    if parser.peek_kind()? is .Object {
+        let packages = Vec.new<str>()
+        parser.enter_object()?
+        loop {
+            let .Some(key) = parser.next_field_key()? else { break }
+            if std.json.key_eq(key, "packages") {
+                packages = parser.decode<Vec<str>>()?
+            } else {
+                parser.skip_value()?
+            }
+        }
+        return packages
+    }
+    parser.decode<Vec<str>>()?
+}
+
+priv fn read_json_manifest(mut parser: std.json.Pull, importer: str, deno: bool, dev: bool) -> Manifest fails { std.json.Bad } {
+    let ast = empty_manifest(importer)
+    parser.enter_object()?
+    loop {
+        let .Some(raw) = parser.next_field_key()? else { break }
+        let name = std.json.key_str(raw)?
+        if !deno && name == "workspaces" {
+            ast.workspaces = json_workspaces(mut parser)?
+        } else if !deno && (name == "dependencies" || name == "devDependencies") {
+            json_section(mut parser, mut ast, .None, !dev || name == "devDependencies")?
+        } else if deno && name == "imports" {
+            json_section(mut parser, mut ast, .None, true)?
+        } else if deno && name == "catalog" {
+            json_section(mut parser, mut ast, .Some(""), importer == ".")?
+        } else if deno && name == "catalogs" {
+            parser.enter_object()?
+            loop {
+                let .Some(key) = parser.next_field_key()? else { break }
+                let catalog = std.json.key_str(key)?
+                json_section(mut parser, mut ast, .Some(catalog), importer == ".")?
+            }
+        } else {
+            parser.skip_value()?
+        }
+    }
+    ast
+}
+
+priv fn json_manifest(source: str, importer: str, deno: bool, dev: bool) -> Manifest fails { Invalid } {
+    let clean = clean_jsonc(source)?
+    let parser = std.json.Pull.new(clean)
+    let manifest = read_json_manifest(mut parser, importer, deno, dev) ?? {
+        fail Invalid { message: "Invalid JSON manifest" }
+    }
+    if !parser.at_end() { fail Invalid { message: "Unexpected data after JSON manifest" } }
+    manifest
+}

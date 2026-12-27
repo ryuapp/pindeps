@@ -1,0 +1,211 @@
+namespace pindeps
+
+// Named fields belong to small fixed schemas. Iterate them to reject duplicate
+// fields, and always traverse large package and specifier tables in source order.
+priv fn lock_field(parent: std.json.DocNode, name: str, kind: std.json.Kind, nullable: bool)
+    -> Option<std.json.DocNode> from { parent } fails { Invalid } {
+    if !parent.is_object() { fail Invalid { message: "Expected an object in lockfile" } }
+    let fields = parent.fields()
+    let found: Option<std.json.DocNode> = .None
+    while fields.next(parent) is .Some(field) {
+        if !field.key_eq(name) { continue }
+        if found.is_some() { fail Invalid { message: "Duplicate $name field in lockfile" } }
+        found = .Some(field.value)
+    }
+    if found is .Some(value) {
+        if nullable && value.is_null() { return .None }
+        if value.kind() != kind { fail Invalid { message: "Invalid $name field in lockfile" } }
+    }
+    found
+}
+
+priv fn npm_entries(mut lock: Lock, root: std.json.DocNode, section: str) fails { Invalid } {
+    let .Some(packages) = lock_field(root, section, .Object, false)? else { return }
+    let entries = packages.fields()
+    while entries.next(packages) is .Some(entry) {
+        let path = entry.key_str()
+        let info = entry.value
+        let alias = lock_field(info, "name", .Str, true)?
+        let link = lock_field(info, "link", .Bool, true)?
+        let value = lock_field(info, "version", .Str, true)?
+        // npm 6 stores dependencies directly at the root.
+        if section == "dependencies" {
+            let .Some(node) = value else {
+                fail Invalid { message: "Missing version for $path in package-lock.json" }
+            }
+            lock.versions.insert(move path, node.as_str() ?? "")
+            continue
+        }
+        if path.is_empty() { continue }
+        if link is .Some(flag) {
+            if flag.as_bool() ?? false { continue }
+        }
+        let .Some(node) = value else { continue }
+        let version = node.as_str() ?? ""
+        if version.is_empty() { continue }
+        if (try path.find("/node_modules/")) is .Ok(at) {
+            add_import(mut lock, path[..at].clone(), path[at + 14..].clone(), move version)
+            continue
+        }
+        // npm aliases store the canonical name in the package entry.
+        let name = if alias is .Some(field) {
+            field.as_str() ?? ""
+        } else if path.starts_with("node_modules/") {
+            path[13..].clone()
+        } else {
+            path.clone()
+        }
+        lock.versions.insert(move name, move version)
+    }
+}
+
+priv fn npm_lock(source: str) -> Lock fails { Invalid } {
+    let doc = std.json.Doc.parse(source) ?? { fail Invalid { message: "Invalid package-lock.json format" } }
+    let root = doc.root()
+    if lock_field(root, "lockfileVersion", .Number, true)? is .Some(version) {
+        if version.as_u64().is_none() { fail Invalid { message: "Invalid lockfileVersion in package-lock.json" } }
+    }
+    let lock = empty_lock()
+    npm_entries(mut lock, root, "packages")?
+    npm_entries(mut lock, root, "dependencies")?
+    lock
+}
+
+// Split after the package name, ignoring the first @ of a scoped package.
+priv fn package_at(spec: str) -> Option<u64> {
+    if spec.is_empty() { return .None }
+    let start: u64 = if spec.starts_with("@") { 1 } else { 0 }
+    let at = spec.find_from("@", start) ?? { return .None }
+    if at + 1 >= spec.len() { return .None }
+    .Some(at)
+}
+
+priv fn bun_lock(source: str) -> Lock fails { Invalid } {
+    let json = clean_jsonc(source)?
+    let doc = std.json.Doc.parse(json) ?? { fail Invalid { message: "Invalid bun.lock format" } }
+    let root = doc.root()
+    let .Some(version) = root.get("lockfileVersion") else {
+        fail Invalid { message: "Missing lockfileVersion in bun.lock" }
+    }
+    if !version.is_number() { fail Invalid { message: "Invalid lockfileVersion in bun.lock" } }
+    let paths = Map.new<str, str>()
+    if root.get("workspaces") is .Some(workspaces) {
+        if !workspaces.is_object() { fail Invalid { message: "Invalid workspaces in bun.lock" } }
+        let entries = workspaces.fields()
+        loop {
+            let .Some(entry) = entries.next(workspaces) else { break }
+            if entry.value.get("name") is .Some(name) {
+                let text = name.as_str() ?? { fail Invalid { message: "Invalid workspace name in bun.lock" } }
+                paths.insert(move text, entry.key_str())
+            }
+        }
+    }
+    let lock = empty_lock()
+    let .Some(packages) = root.get("packages") else { return lock }
+    if !packages.is_object() { fail Invalid { message: "Invalid packages in bun.lock" } }
+    let entries = packages.fields()
+    loop {
+        let .Some(entry) = entries.next(packages) else { break }
+        // Only the first element of each heterogeneous tuple is the resolved specifier.
+        let first = entry.value.at(0) ?? { fail Invalid { message: "Invalid package in bun.lock" } }
+        let spec = first.as_str() ?? { fail Invalid { message: "Invalid package specifier in bun.lock" } }
+        let .Some(at) = package_at(spec) else { continue }
+        let key = entry.key_str()
+        let resolved = spec[at + 1..]
+        if key == spec[..at] {
+            lock.versions.insert(move key, resolved.clone())
+        } else if key.ends_with("/${spec[..at]}") {
+            // An override is keyed by workspace name, including any scope.
+            let workspace = key[..key.len() - at - 1]
+            if paths.lookup(workspace) is .Some(path) {
+                add_import(mut lock, path, spec[..at].clone(), resolved.clone())
+            }
+        }
+    }
+    lock
+}
+
+priv fn deno_resolution(mut lock: Lock, path: str, spec: str, resolved: str) {
+    if !spec.starts_with("npm:") && !spec.starts_with("jsr:") { return }
+    let body = spec[4..]
+    let .Some(at) = package_at(body) else { return }
+    let name = body[..at].clone()
+    let version = if spec.starts_with("jsr:") && resolved.starts_with("jsr:") {
+        let .Some(split) = package_at(resolved[4..]) else { return }
+        resolved[5 + split..].clone()
+    } else {
+        if resolved.contains(":") { return }
+        // npm peer resolutions follow the version after an underscore.
+        let end = resolved.find("_") ?? resolved.len()
+        resolved[..end].clone()
+    }
+    if path.is_empty() {
+        lock.versions.insert(move name, move version)
+    } else {
+        add_import(mut lock, path, move name, move version)
+    }
+}
+
+priv fn deno_imports(mut lock: Lock, path: str, parent: std.json.DocNode, section: str,
+                     resolutions: Map<str, str>) fails { Invalid } {
+    let .Some(specs) = lock_field(parent, section, .Array, false)? else { return }
+    let items = specs.elems()
+    while items.next(specs) is .Some(item) {
+        if !item.is_str() { fail Invalid { message: "Invalid $section entry in deno.lock" } }
+        if resolutions.is_empty() { continue }
+        let spec = item.as_str() ?? ""
+        if resolutions.lookup(spec) is .Some(resolved) {
+            deno_resolution(mut lock, path, spec, resolved)
+        }
+    }
+}
+
+// Discovery validates the workspace shape and only copies member paths.
+// Pinning indexes specifiers once for lookup from each workspace dependency.
+priv fn read_deno_lock(source: str, discover: bool) -> (Lock, Vec<str>) fails { Invalid } {
+    let doc = std.json.Doc.parse(source) ?? { fail Invalid { message: "Invalid deno.lock format" } }
+    let root = doc.root()
+    let lock = empty_lock()
+    let paths = Vec.new<str>()
+    let resolutions = Map.new<str, str>()
+    let members: Option<std.json.DocNode> = .None
+    if lock_field(root, "workspace", .Object, true)? is .Some(workspace) {
+        members = lock_field(workspace, "members", .Object, false)?
+    }
+    if !discover {
+        let _ = lock_field(root, "version", .Str, true)?
+        if lock_field(root, "specifiers", .Object, false)? is .Some(specifiers) {
+            let entries = specifiers.fields()
+            while entries.next(specifiers) is .Some(entry) {
+                let spec = entry.key_str()
+                let resolved = entry.value.as_str() ?? { fail Invalid { message: "Invalid specifier in deno.lock" } }
+                deno_resolution(mut lock, "", spec, resolved)
+                if members.is_some() { resolutions.insert(move spec, move resolved) }
+            }
+        }
+    }
+    if members is .Some(table) {
+        let entries = table.fields()
+        while entries.next(table) is .Some(entry) {
+            let path = entry.key_str()
+            let member = entry.value
+            deno_imports(mut lock, path, member, "dependencies", resolutions)?
+            if lock_field(member, "packageJson", .Object, true)? is .Some(pkg) {
+                deno_imports(mut lock, path, pkg, "dependencies", resolutions)?
+                deno_imports(mut lock, path, pkg, "devDependencies", resolutions)?
+            }
+            if discover { paths.push(move path) }
+        }
+    }
+    (lock, paths)
+}
+
+priv fn deno_members(source: str) -> Vec<str> fails { Invalid } {
+    let (_, paths) = read_deno_lock(source, true)?
+    paths
+}
+
+priv fn deno_lock(source: str) -> Lock fails { Invalid } {
+    let (lock, _) = read_deno_lock(source, false)?
+    lock
+}

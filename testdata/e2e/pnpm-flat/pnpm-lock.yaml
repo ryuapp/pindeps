@@ -1,0 +1,28 @@
+lockfileVersion: '9.0'
+
+catalogs:
+  dev:
+    jsonc-parser:
+      specifier: ^3.3.0
+      version: 3.3.1
+
+importers:
+  .:
+    dependencies:
+      react:
+        specifier: ^19.0.0
+        version: 19.1.1
+  api:
+    dependencies:
+      react:
+        specifier: ^17.0.0
+        version: 17.0.2
+  web:
+    dependencies:
+      react:
+        specifier: ^18.0.0
+        version: 18.3.1
+    devDependencies:
+      jsonc-parser:
+        specifier: catalog:dev
+        version: 3.3.1

@@ -1,0 +1,5 @@
+packages: ['*', '!ignored']
+
+catalogs:
+  dev:
+    jsonc-parser: ^3.3.0

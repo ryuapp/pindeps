@@ -6,8 +6,26 @@
   "repository": "ryuapp/pindeps",
   "type": "module",
   "bin": "./bin",
-  "files": ["bin"],
+  "files": [
+    "bin"
+  ],
   "engines": {
     "node": ">=22.12.0"
+  },
+  "packageManager": "bun@1.5.0",
+  "scripts": {
+    "dev": "bun run build:wasm && bun src/main.ts",
+    "build:wasm": "cd core && blood pkg fetch && blood build pindeps --frozen --target wasm32-unknown-unknown --emit cdylib --opt s -o pindeps.wasm",
+    "build": "bun run build:wasm && bun scripts/build.ts",
+    "test": "bun run build:wasm && bun test ./src",
+    "test:e2e": "bun test ./e2e",
+    "typecheck": "bun check",
+    "format": "bun fmt",
+    "lint": "bun lint",
+    "fix": "bun lint --fix && bun fmt"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0",
+    "enogu": "0.7.0"
   }
 }

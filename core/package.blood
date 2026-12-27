@@ -1,0 +1,12 @@
+Package {
+    name: "pindeps"
+    caps: []
+    deps: [
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["pin"]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+}

@@ -1,0 +1,133 @@
+namespace pindeps
+
+priv fn yaml_document(source: str) -> yaml.Doc fails { Invalid } {
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true }
+    let doc = yaml.parse_with(source, options) ?? { fail Invalid { message: "Invalid YAML" } }
+    if doc.root_id() is .Some(root) {
+        if doc.kind(root) != .Map { fail Invalid { message: "Expected a YAML mapping" } }
+    }
+    doc
+}
+
+// Keep the original nodes for edits and the resolved value for lookups.
+priv struct YamlPair {
+    name: str
+    key: yaml.NodeId
+    raw: yaml.NodeId
+    value: yaml.NodeId
+}
+
+// Map children alternate between key and value on the YAML tape.
+priv fn yaml_pairs(doc: yaml.Doc, parent: yaml.NodeId) -> Vec<YamlPair> fails { Invalid } {
+    if doc.kind(parent) != .Map { fail Invalid { message: "Expected a YAML mapping" } }
+    let pairs = Vec.with_capacity<YamlPair>(doc.pair_count(parent))
+    let next = doc.first_child(parent)
+    while next.is_some() {
+        let .Some(key) = next else { break }
+        let .Some(value) = doc.next_child(parent, key) else { fail Invalid { message: "Missing YAML value" } }
+        let .Some(name) = doc.as_str(key) else { fail Invalid { message: "Invalid YAML key" } }
+        let .Some(node) = doc.resolve(value) else { fail Invalid { message: "Invalid YAML alias" } }
+        pairs.push(YamlPair { name, key, raw: value, value: node })
+        next = doc.next_child(parent, value)
+    }
+    pairs
+}
+
+priv fn yaml_field(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> Option<str> {
+    let .Some(node) = doc.get(parent, key) else { return .None }
+    let .Some(value) = doc.resolve(node) else { return .None }
+    doc.as_str(value)
+}
+
+priv fn yarn_lock(source: str) -> Lock fails { Invalid } {
+    let doc = yaml_document(source)?
+    let .Some(root) = doc.root_id() else { fail Invalid { message: "Invalid yarn.lock" } }
+    let entries = yaml_pairs(doc, root)?
+    let lock = empty_lock()
+    let ranges = Map.new<str, str>()
+    for entry in entries {
+        if entry.name == "__metadata" || entry.name.contains("@workspace:") { continue }
+        let .Some(version) = yaml_field(doc, entry.value, "version") else { continue }
+        // A single resolution can cover several Yarn descriptors.
+        for descriptor in entry.name.split(", ") {
+            let start: u64 = if descriptor.starts_with("@") { 1 } else { 0 }
+            let at = descriptor.find_from("@", start) ?? { continue }
+            if at == 0 { continue }
+            lock.versions.insert(descriptor[..at].clone(), version.clone())
+            ranges.insert(descriptor.clone(), version.clone())
+        }
+    }
+    for entry in entries {
+        if !entry.name.contains("@workspace:") { continue }
+        let .Some(resolution) = yaml_field(doc, entry.value, "resolution") else { continue }
+        let at = resolution.find("@workspace:") ?? { continue }
+        let path = resolution[at + 11..].clone()
+        let .Some(deps) = doc.get(entry.value, "dependencies") else { continue }
+        for dep in yaml_pairs(doc, deps)? {
+            let .Some(spec) = doc.as_str(dep.value) else { continue }
+            if ranges.lookup("${dep.name}@$spec") is .Some(version) {
+                add_import(mut lock, path, dep.name.clone(), move version)
+            }
+        }
+    }
+    lock
+}
+
+priv fn pnpm_version(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Invalid } {
+    let raw = if doc.as_str(node) is .Some(value) {
+        value
+    } else {
+        yaml_field(doc, node, "version") ?? { fail Invalid { message: "Missing pnpm lock version" } }
+    }
+    if raw.starts_with("link:") || raw.starts_with("file:") { return "" }
+    // Remove scoped aliases before stripping peer suffixes, since the
+    // package name itself can contain underscores (e.g. @jsr/ryu__enogu).
+    let start: u64 = 0
+    if raw.starts_with("@") {
+        let at = raw.find_from("@", 1) ?? { return "" }
+        start = at + 1
+    } else if doc.kind(node) == .Scalar {
+        while start < raw.len() && (raw.byte(start) < '0' || raw.byte(start) > '9') {
+            start += 1
+        }
+    }
+    let peer = raw.find_from("(", start) ?? raw.len()
+    let legacy = raw.find_from("_", start) ?? raw.len()
+    raw[start..std.num.min(peer, legacy)].clone()
+}
+
+priv fn pnpm_importer(mut lock: Lock, doc: yaml.Doc, node: yaml.NodeId, path: Option<str>) fails { Invalid } {
+    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let .Some(deps) = doc.get(node, section) else { continue }
+        for dep in yaml_pairs(doc, deps)? {
+            let version = pnpm_version(doc, dep.value)?
+            if version.is_empty() { continue }
+            if path is .Some(importer) { add_import(mut lock, importer, dep.name.clone(), version.clone()) }
+            lock.versions.insert(dep.name.clone(), move version)
+        }
+    }
+}
+
+priv fn pnpm_lock(source: str) -> Lock fails { Invalid } {
+    let doc = yaml_document(source)?
+    let .Some(root) = doc.root_id() else { fail Invalid { message: "Invalid pnpm-lock.yaml" } }
+    let lock = empty_lock()
+    if doc.get(root, "importers") is .Some(importers) {
+        for importer in yaml_pairs(doc, importers)? {
+            pnpm_importer(mut lock, doc, importer.value, .Some(importer.name.clone()))?
+        }
+    } else {
+        pnpm_importer(mut lock, doc, root, .None)?
+    }
+    if doc.get(root, "catalogs") is .Some(catalogs) {
+        for catalog in yaml_pairs(doc, catalogs)? {
+            for dep in yaml_pairs(doc, catalog.value)? {
+                let version = pnpm_version(doc, dep.value)?
+                if !version.is_empty() {
+                    lock.catalogs.insert(catalog_key(catalog.name, dep.name), move version)
+                }
+            }
+        }
+    }
+    lock
+}

@@ -1,0 +1,179 @@
+namespace pindeps
+
+@derive(std.Json)
+priv struct File { path: str, content: str }
+
+@derive(std.Json)
+priv struct Project {
+    manager: str
+    lockfile: str
+    files: Vec<File>
+    dev: bool
+    check: bool
+}
+
+priv fn parse_lock(manager: str, source: str) -> Lock fails { Invalid } {
+    match manager {
+        "npm" => npm_lock(source)?,
+        "bun" => bun_lock(source)?,
+        "deno" => deno_lock(source)?,
+        "pnpm" => pnpm_lock(source)?,
+        "yarn" => yarn_lock(source)?,
+        _ => fail Invalid { message: "Unknown package manager: $manager" },
+    }
+}
+
+priv fn parse_manifest(file: File, dev: bool) -> Manifest fails { Invalid } {
+    if file.path == "pnpm-workspace.yaml" { return workspace_manifest(file.content)? }
+    let importer = if file.path.contains("/") { std.path.parent(file.path) ?? "." } else { "." }
+    let deno = file.path.ends_with("deno.json") || file.path.ends_with("deno.jsonc")
+    json_manifest(file.content, importer, deno, dev)?
+}
+
+priv fn process_project(project: Project) -> Vec<Report> fails { Invalid } {
+    let lock = parse_lock(project.manager, project.lockfile)?
+    if lock.versions.is_empty() && lock.importers.is_empty() && lock.catalogs.is_empty() {
+        fail Invalid { message: "No lockfile found or unable to parse lockfile" }
+    }
+    let only_referenced = project.manager == "deno" || (project.manager == "pnpm" && project.dev)
+    let manifests = Vec.with_capacity<Manifest>(project.files.len())
+    for file in project.files {
+        let manifest = try {
+            parse_manifest(file, project.dev)?
+        } catch {
+            Invalid { message } => fail Invalid { message: "${file.path}: $message" },
+        }
+        manifests.push(move manifest)
+    }
+    if only_referenced { select_catalogs(mut lock, manifests) }
+    let reports = Vec.with_capacity<Report>(manifests.len())
+    for i in 0..manifests.len() {
+        reports.push(pin_manifest(lock, manifests[i], project.files[i].content, only_referenced, project.check)?)
+    }
+    reports
+}
+
+@derive(std.Json)
+priv struct Roots { root: Option<str>, workspace: Option<str>, deno: Option<str>, pnpm: Option<str> }
+
+@derive(std.Json)
+priv struct Workspace { dir: str, mode: str, exclude: bool }
+
+@derive(std.Json)
+priv struct Discovery { workspaces: Vec<Workspace>, members: Vec<str> }
+
+priv fn workspace_paths(patterns: Vec<str>) -> Vec<Workspace> {
+    let paths = Vec.new<Workspace>()
+    for raw in patterns {
+        let exclude = raw.starts_with("!")
+        let pattern = if exclude { raw[1..] } else { raw }
+        let dir = pattern.clone()
+        let mode = "direct"
+        if pattern == "*" || pattern == "**" {
+            dir = "."
+            mode = if pattern == "*" { "children" } else { "recursive" }
+        } else if pattern.ends_with("/**") {
+            dir = pattern[..pattern.len() - 3].clone()
+            mode = "recursive"
+        } else if pattern.ends_with("/*") {
+            dir = pattern[..pattern.len() - 2].clone()
+            mode = "children"
+        }
+        if dir.is_empty() || dir.contains("*") { continue }
+        paths.push(Workspace { dir, mode, exclude })
+    }
+    paths
+}
+
+priv fn discover_packages(roots: Roots) -> Vec<Workspace> fails { Invalid } {
+    if roots.workspace is .Some(source) {
+        if pnpm_patterns(source)? is .Some(patterns) { return workspace_paths(patterns) }
+    }
+    if roots.root is .Some(source) {
+        let manifest = json_manifest(source, ".", false, false)?
+        if !manifest.workspaces.is_empty() { return workspace_paths(manifest.workspaces) }
+    }
+    // A settings-only pnpm-workspace.yaml may have no packages key.
+    // Use the locked members instead of walking unrelated directories.
+    let paths = Vec.new<Workspace>()
+    if roots.pnpm is .Some(source) {
+        let doc = yaml_document(source)?
+        let .Some(root) = doc.root_id() else { return paths }
+        let .Some(importers) = doc.get(root, "importers") else { return paths }
+        for entry in yaml_pairs(doc, importers)? {
+            let dir = entry.name
+            if dir == "." || dir.is_empty() || dir.starts_with("/") || dir.contains("\\") || dir.contains(":") { continue }
+            let local = true
+            for part in dir.split("/") {
+                if part == ".." || part == "node_modules" { local = false }
+            }
+            if local { paths.push(Workspace { dir: dir.clone(), mode: "direct", exclude: false }) }
+        }
+    }
+    paths
+}
+
+// Only the host can enumerate the filesystem. Return the paths it needs
+// before it sends the complete set of manifests for one pinning operation.
+priv fn discover(roots: Roots) -> Discovery fails { Invalid } {
+    let result = Discovery { workspaces: discover_packages(roots)?, members: [] }
+    if roots.deno is .Some(source) {
+        result.members = deno_members(source)?
+    }
+    result
+}
+
+@derive(std.Json, Copy)
+priv struct Flags { help: bool, version: bool, dev: bool, check: bool }
+
+priv fn parse_flags(args: Vec<str>) -> Flags fails { Invalid } {
+    let flags = Flags { help: false, version: false, dev: false, check: false }
+    for arg in args {
+        if arg == "--" { break }
+        if !arg.starts_with("-") || arg == "-" { continue }
+        let end = arg.find("=") ?? arg.len()
+        let key = arg[..end]
+        let enabled = !arg.ends_with("=false")
+        if end < arg.len() && arg[end..] != "=true" && arg[end..] != "=false" {
+            fail Invalid { message: "unexpected argument '$arg' found" }
+        }
+        if key == "--help" || key == "-h" { flags.help = enabled }
+        else if key == "--version" { flags.version = enabled }
+        else if key == "--dev" { flags.dev = enabled }
+        else if key == "--check" { flags.check = enabled }
+        else { fail Invalid { message: "unexpected argument '$arg' found" } }
+    }
+    flags
+}
+
+priv fn invoke(action: u32, source: str) -> str fails { Invalid } {
+    if action == 0 {
+        let args = std.json.decode<Vec<str>>(source) ?? { fail Invalid { message: "Invalid CLI arguments" } }
+        return std.json.encode(parse_flags(args)?)
+    }
+    if action == 1 {
+        let roots = std.json.decode<Roots>(source) ?? { fail Invalid { message: "Invalid workspace request" } }
+        return std.json.encode(discover(roots)?)
+    }
+    let project = std.json.decode<Project>(source) ?? { fail Invalid { message: "Invalid project request" } }
+    std.json.encode(process_project(project)?)
+}
+
+@derive(std.Json)
+priv struct Failure { error: str }
+
+// The caller owns the buffers. Return the required byte count if output
+// doesn't fit, so the host can retry without accepting a partial response.
+@export("pin")
+pub fn pin(action: u32, input: [u8], mut output: [u8]) -> u32 {
+    let source = std.text.from_utf8_slice(input) ?? { return 0 }
+    let result = try {
+        invoke(action, source)?
+    } catch {
+        Invalid { message } => std.json.encode(Failure { error: message }),
+    }
+    if result.len() <= output.len() {
+        for i in 0..result.len() { output[i] = result.byte(i) }
+    }
+    result.len().to_u32()
+}

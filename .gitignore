@@ -1,1 +1,4 @@
-bin
+/bin
+node_modules/
+/core/.blood/
+/core/pindeps.wasm

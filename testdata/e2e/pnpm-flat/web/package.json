@@ -1,0 +1,9 @@
+{
+  "name": "web",
+  "dependencies": {
+    "react": "^18.0.0"
+  },
+  "devDependencies": {
+    "jsonc-parser": "catalog:dev"
+  }
+}

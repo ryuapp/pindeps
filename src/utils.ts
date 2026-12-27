@@ -1,81 +1,65 @@
-import { statSync } from "@std/fs/unstable-stat";
-import { tryParse } from "@std/semver/try-parse";
+import { readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { Manager, Workspace } from "./core.ts";
 
-export type PackageManager = "npm" | "yarn" | "pnpm" | "bun" | "deno";
-
-export interface LockFile {
+interface LockFile {
   path: string;
-  type: PackageManager;
+  type: Manager;
 }
 
-export interface LockData {
-  versions: Map<string, string>;
-  catalog?: Record<string, string>;
-  catalogs?: Record<string, Record<string, string>>;
-  importers?: Map<string, Map<string, string>>;
+const lockFiles: LockFile[] = [
+  { path: "deno.lock", type: "deno" },
+  { path: "bun.lock", type: "bun" },
+  { path: "pnpm-lock.yaml", type: "pnpm" },
+  { path: "yarn.lock", type: "yarn" },
+  { path: "package-lock.json", type: "npm" },
+];
+
+export function isFile(path: string): boolean {
+  return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
 }
 
-export function shouldPinVersion(version: string): boolean {
-  if (version.startsWith("workspace:") || version.startsWith("catalog:")) {
-    return false;
+export function findLockFile(): LockFile | undefined {
+  return lockFiles.find(({ path }) => isFile(path));
+}
+
+export function findDenoJson(dir: string): string | undefined {
+  return [join(dir, "deno.json"), join(dir, "deno.jsonc")].find(isFile);
+}
+
+export function findPackages(workspaces: Workspace[]): Set<string> {
+  const files = new Set<string>();
+  const excluded = new Set<string>();
+
+  function add(dir: string, paths: Set<string>) {
+    const path = join(dir, "package.json");
+    if (isFile(path)) paths.add(path);
   }
 
-  if (
-    version.startsWith("./") ||
-    version.startsWith("../") ||
-    version.startsWith("/") ||
-    version.startsWith("file:")
-  ) {
-    return false;
-  }
-
-  // HTTP/HTTPS URLs should not be pinned
-  if (version.startsWith("http://") || version.startsWith("https://")) {
-    return false;
-  }
-
-  // Extract version part from protocol prefixes (jsr:, npm:)
-  let versionToCheck = version;
-
-  // For jsr: prefix, extract the version after the last "@"
-  // e.g., "jsr:@ryu/enogu@0.6.2" -> "0.6.2"
-  if (version.startsWith("jsr:")) {
-    const lastAtIndex = version.lastIndexOf("@");
-    if (lastAtIndex > 4) { // Make sure there's an @ after "jsr:"
-      versionToCheck = version.slice(lastAtIndex + 1);
-    } else {
-      // No package name specified, just version after "jsr:"
-      versionToCheck = version.slice(4); // Remove "jsr:"
+  function visit(dir: string, recursive: boolean, paths: Set<string>) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (
+        !entry.isDirectory() ||
+        entry.name === "node_modules" ||
+        entry.name.startsWith(".")
+      )
+        continue;
+      const path = join(dir, entry.name);
+      add(path, paths);
+      if (recursive) visit(path, true, paths);
     }
   }
 
-  // For npm: prefix, extract the version after the last "@"
-  // e.g., "npm:@jsr/ryu__enogu@0.6.2" -> "0.6.2"
-  if (version.startsWith("npm:")) {
-    const lastAtIndex = version.lastIndexOf("@");
-    if (lastAtIndex > 4) { // Make sure there's an @ after "npm:"
-      versionToCheck = version.slice(lastAtIndex + 1);
+  add(".", files);
+  for (const { dir, mode, exclude } of workspaces) {
+    const paths = exclude ? excluded : files;
+    if (mode === "direct") add(dir, paths);
+    else if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      visit(dir, mode === "recursive", paths);
     }
   }
-
-  // Use @std/semver to validate if it's a valid semver version
-  // If it's a valid semver (e.g., 1.0.0, 1.0.0-beta.0), don't pin it
-  // If it's a range (e.g., ^1.0.0, ~1.0.0, *), pin it
-  return !tryParse(versionToCheck);
-}
-
-export function ensureFileSync(path: string): boolean {
-  try {
-    return statSync(path).isFile;
-  } catch {
-    return false;
+  for (const path of excluded) {
+    if (path !== "package.json") files.delete(path);
   }
-}
-
-export function ensureDirSync(path: string): boolean {
-  try {
-    return statSync(path).isDirectory;
-  } catch {
-    return false;
-  }
+  return files;
 }
