@@ -6,7 +6,7 @@
       "name": "pindeps",
       "devDependencies": {
         "@types/bun": "1.5.0",
-        "enogu": "0.7.0",
+        "enogu": "0.7.1",
       },
     },
   },
@@ -17,7 +17,7 @@
 
     "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
 
-    "enogu": ["enogu@0.7.0", "", {}, "sha512-jd5DNHCzgFHInFkzVbjNWK3lW/Pb9+HSF+lJKKpe0EzwCteVOuJeF6MH6ZElr6apQVrFrfqJMyMdp/oaIAythA=="],
+    "enogu": ["enogu@0.7.1", "", {}, "sha512-Q04Mt7L6Kr7VZRxTjacRr265Swa5/WB4QtqLKa6L3m+Bm91itq8IpnbQm/jNvqLWceJvnx1KVTb/+rY6Qw58Zg=="],
 
     "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
   }
